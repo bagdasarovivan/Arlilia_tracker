@@ -12,6 +12,7 @@ alter table journal_entries add column if not exists scrubbed_at timestamptz;
 alter table attempts add column if not exists scrubbed_at timestamptz;
 
 -- ШАГ 2. Функция очистки (dry_run = true — только посчитать, ничего не менять).
+begin;
 create or replace function scrub_old_data(journal_days int default 30, attempt_days int default 14, dry_run boolean default true)
 returns table(what text, rows_affected bigint)
 language plpgsql security definer set search_path = public as $$
@@ -40,6 +41,8 @@ begin
     scrubbed_at = now()
   where scrubbed_at is null and created_at < now() - make_interval(days => attempt_days);
 end $$;
+revoke execute on function public.scrub_old_data(integer,integer,boolean) from public, anon, authenticated;
+commit;
 
 -- ШАГ 3. Включить расширение для расписания (если уже включено — ничего не случится).
 create extension if not exists pg_cron;
