@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Arlilia</title>
 <meta name="theme-color" content="#1A1D23">
 <meta name="description" content="Дневник речевых подходов и самонаблюдений">
@@ -600,12 +600,7 @@ function ensureJsPDF(){
 const auth = { accessToken: null, refreshToken: null, userId: null, email: null, expiresAt: 0 };
 
 function sbHeaders(extra){
-  return {
-    'apikey': SUPABASE_KEY,
-    'Authorization': 'Bearer ' + (auth.accessToken || SUPABASE_KEY),
-    'Content-Type': 'application/json',
-    ...(extra || {}),
-  };
+  return { ...(extra || {}), 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + (auth.accessToken || SUPABASE_KEY), 'Content-Type': 'application/json' };
 }
 function loadSession(){
   try{
@@ -653,7 +648,8 @@ function refreshSession(){
 async function doRefreshSession(){
   syncSessionFromStorage(); // pick up a newer token if another tab rotated it
   if(!auth.refreshToken) return 'invalid';
-  const usedToken = auth.refreshToken;
+  const usedToken = auth.refreshToken, owner = auth.userId;
+  const priorSession=lsGet('arlilia_session',null);
   try{
     const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
       method: 'POST',
@@ -662,7 +658,10 @@ async function doRefreshSession(){
     });
     if(res.ok){
       const data = await res.json();
-      setSession(data);
+      const stored=lsGet('arlilia_session',null);
+      if((priorSession && !stored) || (stored && stored.user_id!==owner) || auth.userId !== owner || (data.user && data.user.id !== owner)) return 'network';
+      syncSessionFromStorage();
+      if(auth.refreshToken === usedToken || auth.refreshToken === data.refresh_token) setSession(data);
       return 'ok';
     }
     if(res.status === 400 || res.status === 401){
@@ -683,7 +682,7 @@ function syncSessionFromStorage(){
     const raw = localStorage.getItem('arlilia_session');
     if(!raw) return;
     const s = JSON.parse(raw);
-    if(s && s.refresh_token && (s.expires_at || 0) >= (auth.expiresAt || 0)){
+    if(s && s.user_id === auth.userId && s.refresh_token && (s.expires_at || 0) >= (auth.expiresAt || 0)){
       auth.accessToken = s.access_token; auth.refreshToken = s.refresh_token;
       auth.userId = s.user_id; auth.email = s.email; auth.expiresAt = s.expires_at;
     }
@@ -699,22 +698,21 @@ async function ensureFreshToken(){
   if(status === 'invalid') auth.sessionInvalid = true;
 }
 async function sbFetch(url, options){
-  options = options || {};
-  options.headers = sbHeaders(options.headers);
-  let res = await fetch(url, options);
+  const owner = auth.userId;
+  const opts = options || {};
+  let res = await fetch(url, { ...opts, headers: sbHeaders(opts.headers) });
+  if(owner !== auth.userId) throw new Error('Account changed');
   if(res.status === 401 && auth.refreshToken){
     const status = await refreshSession();
+    if(owner !== auth.userId) throw new Error('Account changed');
     if(status === 'ok'){
-      options.headers = sbHeaders(options.headers);
-      res = await fetch(url, options);
-    } else if(status === 'invalid'){
-      auth.sessionInvalid = true;
-    }
-    // status === 'network': leave the original 401 as-is and keep the
-    // session — a dropped connection isn't proof the login expired.
+      res = await fetch(url, { ...opts, headers: sbHeaders(opts.headers) });
+    } else if(status === 'invalid') auth.sessionInvalid = true;
   }
+  if(owner !== auth.userId) throw new Error('Account changed');
   return res;
 }
+
 function translateAuthError(data, fallback){
   const raw = (data && (data.error_description || data.msg || data.error_code || data.error)) || '';
   const text = String(raw);
@@ -730,6 +728,7 @@ function translateAuthError(data, fallback){
   return text || fallback;
 }
 async function login(email, password){
+  state.loginEmail = email;
   state.loginBusy = true; state.loginError = null; state.loginNotice = null; render();
   try{
     const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
@@ -744,9 +743,10 @@ async function login(email, password){
       return;
     }
     setSession(data);
+    state = initialState();
     state.loggedIn = true;
-    state.loginBusy = false;
-    await loadAll();
+    const ok = await loadAll();
+    if(ok === false){ clearSession(); state.loggedIn = false; state.loginError = 'Не удалось подтвердить сессию. Войдите снова.'; }
     render();
   }catch(e){
     state.loginError = 'Нет соединения с сервером';
@@ -754,7 +754,8 @@ async function login(email, password){
   }
 }
 async function signUp(email, password){
-  state.loginBusy = true; state.loginError = null; render();
+  state.loginEmail = email;
+  state.loginBusy = true; state.loginError = null; state.loginNotice = null; render();
   try{
     const res = await fetch(`${SUPABASE_URL}/auth/v1/signup`, {
       method: 'POST',
@@ -782,35 +783,40 @@ async function signUp(email, password){
   }
 }
 function logout(){
+  clearTimeout(journalSaveTimer);
+  // Do not discard data waiting for a network connection. Keep queues account-scoped.
   clearLocalUserData();
   clearSession();
-  state.loggedIn = false;
-  state.loaded = false;
-  state.entries = []; state.journalEntries = [];
-  render();
+  state = initialState();
+  location.reload();
 }
 
 async function resetAllData(){
-  if(!auth.userId) return;
+  if(!auth.userId || state.resetBusy) return;
+  if(pendingSyncCount() || flushing){
+    showToast('Сначала отправьте ожидающие синхронизации записи'); return;
+  }
   state.resetBusy = true; render();
   try{
-    await sbFetch(`${SUPABASE_URL}/rest/v1/attempts?user_id=eq.${auth.userId}`, { method:'DELETE' });
-    await sbFetch(`${SUPABASE_URL}/rest/v1/journal_entries?user_id=eq.${auth.userId}`, { method:'DELETE' });
-    await saveStartDate(null);
-    state.entries = [];
-    state.journalEntries = [];
-    lsSet(outboxKey(), []); lsSet(jPendKey(), {}); saveCache();
+    for(const table of ['attempts', 'journal_entries', 'day_goals']){
+      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/${table}?user_id=eq.${auth.userId}`, { method:'DELETE' });
+      if(!res.ok) throw new Error(table + ': ' + res.status);
+    }
+    if(!await saveStartDate(null)) throw new Error('start_date');
+    state.entries = []; state.journalEntries = []; state.dayGoals = {};
     state.confirmReset = false;
-    state.resetBusy = false;
+    saveCache();
     showToast('Все данные сброшены — можно начинать заново');
-    render();
   }catch(e){
-    console.error(e);
-    state.resetBusy = false;
-    showToast('Не удалось сбросить данные — проверьте соединение');
-    render();
+    console.error('reset failed', e);
+    await loadAll().catch(()=>{});
+    showToast('Сброс не завершён. Часть данных могла быть удалена; проверьте историю и повторите.');
+  }finally{
+    state.resetBusy = false; render();
   }
 }
+
+
 
 /* Вопросы к ФТ (речевому поступку) — по текстам логопеда, версия от 10 ноября */
 const TITLE_OPTIONS = ['Подходы', 'Телефон', 'Публичное выступление', 'Другое'];
@@ -857,6 +863,7 @@ const FT_LIST_KEYS = ['ritual', 'start', 'method', 'voice'];
 const FT_SPEECH_KEYS = ['start', 'method', 'voice'];
 const FT_ITEM_SHORT = {};
 FT_LIST_KEYS.forEach(k=> FT_LISTS[k].items.forEach(it=>{ FT_ITEM_SHORT[it.id] = it.s; }));
+
 function ftDetailsText(title, d){
   const labels = FT_DETAIL_LABELS[title];
   if(!labels || !Array.isArray(d)) return '';
@@ -931,7 +938,7 @@ EXERCISE_CATEGORIES.forEach(cat=>{
   cat.items.forEach((it,i)=>{ it.id = cat.id + '-' + String(i+1).padStart(2,'0'); });
 });
 
-let state = {
+function initialState(){ return {
   tab: 'practice',            // practice | journal | progress | settings
   loaded: false,
   loggedIn: false,
@@ -979,7 +986,9 @@ let state = {
   reportDate: todayKey(), // which single day the PDF/copy exports cover
   lastTab: 'practice', // which bottom-nav tab to return to when leaving Настройки
   streakInfoOpen: false,
-};
+  loginEmail: '',
+}; }
+let state = initialState();
 
 /* ---------- storage (Supabase) ---------- */
 const SILENT_LABEL = 'Режим молчания';
@@ -1158,13 +1167,17 @@ function journalDraftToRow(e){
 function lsGet(key, fallback){
   try{ const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }catch(e){ return fallback; }
 }
-function lsSet(key, val){ try{ localStorage.setItem(key, JSON.stringify(val)); }catch(e){} }
+function lsSet(key, val){
+  try{ localStorage.setItem(key, JSON.stringify(val)); return true; }
+  catch(e){ console.error('local storage write failed', e); return false; }
+}
 const cacheKey  = ()=> 'arlilia_cache_' + auth.userId;
 const outboxKey = ()=> 'arlilia_outbox_' + auth.userId;
 const jPendKey  = ()=> 'arlilia_jpending_' + auth.userId;
+const gPendKey  = ()=> 'arlilia_gpending_' + auth.userId;
 function saveCache(){
-  if(!auth.userId || !state.loaded) return;
-  lsSet(cacheKey(), { entries: state.entries, journal: state.journalEntries, goals: state.dayGoals, startDate: state.settings.startDate || null });
+  if(!auth.userId || !state.loaded) return false;
+  return lsSet(cacheKey(), { entries: state.entries, journal: state.journalEntries, goals: state.dayGoals, startDate: state.settings.startDate || null });
 }
 function loadCache(){
   const c = lsGet(cacheKey(), null);
@@ -1172,85 +1185,126 @@ function loadCache(){
   state.entries = Array.isArray(c.entries) ? c.entries : [];
   state.journalEntries = Array.isArray(c.journal) ? c.journal : [];
   state.dayGoals = (c.goals && typeof c.goals === 'object') ? c.goals : {};
-  if(c.startDate) state.settings.startDate = c.startDate;
+  state.settings.startDate = c.startDate || null;
   return true;
 }
 function clearLocalUserData(){
   if(!auth.userId) return;
-  try{ [cacheKey(), outboxKey(), jPendKey(), 'arlilia_last_seen'].forEach(k=>localStorage.removeItem(k)); }catch(e){}
+  // The queues must survive sign-out and only be read by the matching user.
+  try{ [cacheKey(), 'arlilia_last_seen'].forEach(k=>localStorage.removeItem(k)); }catch(e){}
 }
 function isNetworkError(err){ return err instanceof TypeError; }
+function makeAttemptId(){
+  if(globalThis.crypto && crypto.randomUUID) return crypto.randomUUID();
+  // Older WebViews: getRandomValues is still available on secure origins.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
+  const h = Array.from(bytes, b=>b.toString(16).padStart(2,'0')).join('');
+  return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
+}
 function mergeOutboxIntoEntries(){
-  lsGet(outboxKey(), []).forEach(it=>{
-    if(state.entries.some(x=>x.id === it.tempId)) return;
+  for(const it of lsGet(outboxKey(), [])){
+    if(state.entries.some(x=>String(x.id) === String(it.tempId) || (it.row.id && String(x.id)===String(it.row.id)))) continue;
     state.entries.push({ ...rowToAttempt({ ...it.row, id: it.tempId }), pending: true });
-  });
+  }
   state.entries.sort((a,b)=>a.ts-b.ts);
 }
-let flushing = false;
-let flushQueued = false;
-async function flushOutbox(){
-  if(!auth.userId || !state.loggedIn) return;
-  if(flushing){ flushQueued = true; return; }
-  flushing = true;
-  state.flushError = null;
-  try{
-    let changed = false;
-    // 1) attempts made offline
-    for(const it of lsGet(outboxKey(), [])){
-      try{
-        const res = await sbFetch(`${SUPABASE_URL}/rest/v1/attempts`, {
-          method: 'POST', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify(it.row),
-        });
-        if(res.status === 401) break; // not signed in right now — try again later
-        let rows = null;
-        if(res.ok) rows = await res.json();
-        if(res.ok && Array.isArray(rows) && rows[0]){
-          const idx = state.entries.findIndex(x=>x.id === it.tempId);
-          const real = rowToAttempt(rows[0]);
-          if(idx >= 0) state.entries[idx] = real; else state.entries.push(real);
-        } else {
-          // Сервер отказал: запись остаётся на телефоне (⏳) и не теряется.
-          const et = await res.text().catch(()=>'');
-          state.flushError = saveErrorText0(res.status, et) + ' (код ' + res.status + ')';
-          console.error('outbox item not accepted', res.status, et);
-          if(res.status >= 500 || /PGRST204|42703|column|schema cache/i.test(et)) break;
-          continue; // другая запись может пройти
-        }
-        lsSet(outboxKey(), lsGet(outboxKey(), []).filter(x=>x.tempId !== it.tempId));
-        changed = true;
-      }catch(e){ break; } // still offline
-    }
-    // 2) journal entries saved offline
-    const pend = lsGet(jPendKey(), {});
-    for(const date of Object.keys(pend)){
-      try{
-        const res = await sbFetch(`${SUPABASE_URL}/rest/v1/journal_entries?on_conflict=entry_date,user_id`, {
-          method: 'POST', headers: { 'Prefer': 'resolution=merge-duplicates,return=representation' }, body: JSON.stringify([pend[date]]),
-        });
-        if(res.status === 401) break;
-        if(res.ok){
-          const rows = await res.json();
-          if(Array.isArray(rows) && rows[0]){
-            const updated = rowToJournal(rows[0]);
-            const idx = state.journalEntries.findIndex(j=>j.entryDate === updated.entryDate);
-            if(idx >= 0) state.journalEntries[idx] = updated; else state.journalEntries.push(updated);
-            if(state.journalDraft && state.journalDraft.entryDate === updated.entryDate && !state.journalFormActive) state.journalDraft = updated;
-          }
-        } else {
-          const et = await res.text().catch(()=>'');
-          if(!(res.status >= 400 && res.status < 500) || /PGRST204|42703|column|schema cache/i.test(et)) break;
-        }
-        const left = lsGet(jPendKey(), {}); delete left[date]; lsSet(jPendKey(), left);
-        changed = true;
-      }catch(e){ break; }
-    }
-    if(changed){ saveCache(); if(!state.practiceActive && !state.journalFormActive) render(); }
-  } finally {
-    flushing = false;
-    if(flushQueued){ flushQueued = false; flushOutbox(); }
+function mergePendingJournal(){
+  const queued = lsGet(jPendKey(), {});
+  for(const [date,row] of Object.entries(queued)){
+    const idx = state.journalEntries.findIndex(j=>j.entryDate === date);
+    if(row.__delete){ if(idx >= 0) state.journalEntries.splice(idx,1); continue; }
+    const draft = rowToJournal(row);
+    if(idx >= 0) state.journalEntries[idx] = draft; else state.journalEntries.push(draft);
   }
 }
+function mergePendingGoals(){
+  const pending = lsGet(gPendKey(), {});
+  for(const [date,row] of Object.entries(pending)){
+    state.dayGoals[date] = { goal: row.goal || '', description: row.description || '', unsynced:true };
+  }
+}
+function removePendingIfSame(key, date, sent){
+  const queued = lsGet(key, {});
+  if(JSON.stringify(queued[date]) !== JSON.stringify(sent)) return false;
+  delete queued[date];
+  return lsSet(key, queued);
+}
+let flushing = false, flushQueued = false;
+async function flushOutbox(){
+  if(!auth.userId || !state.loggedIn || state.resetBusy) return false;
+  if(flushing){ flushQueued = true; return false; }
+  const owner = auth.userId, ak = outboxKey(), jk = jPendKey(), gk = gPendKey();
+  const active = ()=>auth.userId===owner && state.loggedIn;
+  flushing = true; state.flushError = null;
+  let changed = false;
+  try{
+    // Assign a durable client ID before the first network send; retries are idempotent.
+    let attempts = lsGet(ak, []);
+    if(attempts.some(it=>!it.row.id)){
+      attempts = attempts.map(it=>it.row.id ? it : {...it, row:{...it.row, id:makeAttemptId()}});
+      if(!lsSet(ak, attempts)){ state.flushError = 'Недостаточно памяти на устройстве'; return false; }
+    }
+    for(const it of attempts){
+      if(!active()) return false;
+      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/attempts?on_conflict=id`, {
+        method:'POST', headers:{ 'Prefer':'resolution=ignore-duplicates,return=representation' }, body:JSON.stringify(it.row)
+      });
+      if(!active()) return false;
+      if(!res.ok){ state.flushError = saveErrorText0(res.status, await res.text().catch(()=>'')); break; }
+      let rows = await res.json();
+      if(!rows.length){ // The first response may have been lost after the server saved the row.
+        const existing = await sbFetch(`${SUPABASE_URL}/rest/v1/attempts?id=eq.${it.row.id}&user_id=eq.${owner}`);
+        if(!existing.ok){ state.flushError='Не удалось подтвердить сохранение'; break; }
+        rows = await existing.json();
+      }
+      if(!active() || !Array.isArray(rows) || !rows[0]) break;
+      const real = rowToAttempt(rows[0]);
+      state.entries = state.entries.filter(x=>x.id!==it.tempId && x.id!==real.id).concat(real).sort((a,b)=>a.ts-b.ts);
+      if(!lsSet(ak, lsGet(ak, []).filter(x=>x.tempId!==it.tempId))) state.flushError='Недостаточно памяти на устройстве';
+      changed = true;
+    }
+    for(const [date,row] of Object.entries(lsGet(jk, {}))){
+      if(!active()) return false;
+      const res = await sbFetch(row.__delete
+        ? `${SUPABASE_URL}/rest/v1/journal_entries?entry_date=eq.${date}&user_id=eq.${owner}`
+        : `${SUPABASE_URL}/rest/v1/journal_entries?on_conflict=entry_date,user_id`,
+        row.__delete ? {method:'DELETE'} : {method:'POST',headers:{'Prefer':'resolution=merge-duplicates,return=representation'},body:JSON.stringify([row])});
+      if(!active()) return false;
+      if(!res.ok){ state.flushError = saveErrorText0(res.status, await res.text().catch(()=>'')); if(res.status===401 || res.status>=500) break; continue; }
+      const rows = row.__delete ? [] : await res.json();
+      if(!row.__delete && (!Array.isArray(rows) || !rows[0])){ state.flushError='Сервер не подтвердил сохранение дневника'; continue; }
+      if(removePendingIfSame(jk,date,row)){
+        const idx = state.journalEntries.findIndex(j=>j.entryDate===date);
+        if(row.__delete){ if(idx>=0) state.journalEntries.splice(idx,1); }
+        else {
+          const updated = rowToJournal(rows[0]);
+          if(idx>=0) state.journalEntries[idx]=updated; else state.journalEntries.push(updated);
+          if(state.journalDraft && state.journalDraft.entryDate===date && !state.journalFormActive) state.journalDraft=updated;
+        }
+        changed = true;
+      } else if(lsGet(jk,{})[date] && JSON.stringify(lsGet(jk,{})[date])!==JSON.stringify(row)) flushQueued = true;
+    }
+    for(const [date,row] of Object.entries(lsGet(gk, {}))){
+      if(!active()) return false;
+      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/day_goals?on_conflict=user_id,goal_date`, {
+        method:'POST', headers:{'Prefer':'resolution=merge-duplicates,return=minimal'},body:JSON.stringify([row])
+      });
+      if(!active()) return false;
+      if(!res.ok){ state.flushError = saveErrorText0(res.status, await res.text().catch(()=>'')); if(res.status===401 || res.status>=500) break; continue; }
+      if(removePendingIfSame(gk,date,row)){
+        state.dayGoals[date] = {goal:row.goal||'',description:row.description||''}; changed=true;
+      } else if(lsGet(gk,{})[date] && JSON.stringify(lsGet(gk,{})[date])!==JSON.stringify(row)) flushQueued=true;
+    }
+  }catch(e){ if(active()) state.flushError = 'Нет связи с сервером'; }
+  finally{
+    flushing=false;
+    if(active() && changed){ saveCache(); if(!state.practiceActive && !state.journalFormActive && !state.goalEditing && !state.pwOpen && !state.startDateSaving && !state.resetBusy) render(); }
+    if(flushQueued){ flushQueued=false; if(active()) setTimeout(()=>flushOutbox(),0); }
+  }
+  return active() && pendingSyncCount() === 0;
+}
+
 
 // Adds whatever is typed in a wizard «Другое» field to that answer. Returns true if something was added.
 function commitWizOther(){
@@ -1267,58 +1321,48 @@ function commitWizOther(){
 }
 
 async function loadAll(){
-  auth.sessionInvalid = false;
-  state.loadOffline = false;
-  const loadStartedAt = Date.now();
+  if(!auth.userId) return false;
+  const owner = auth.userId;
+  const active = ()=>auth.userId===owner && state.loggedIn;
+  auth.sessionInvalid = false; state.loadOffline = false;
+  if(!state.loaded) loadCache();
+  const initialIds=new Set(state.entries.map(e=>String(e.id)));
   await ensureFreshToken();
-  // Все запросы стартуют одновременно, а не по очереди — загрузка в разы быстрее.
-  const pAttempts = fetchAllRows(`${SUPABASE_URL}/rest/v1/attempts?select=*&user_id=eq.${auth.userId}&order=created_at.asc`);
-  const pJournal = fetchAllRows(`${SUPABASE_URL}/rest/v1/journal_entries?select=*&user_id=eq.${auth.userId}&order=entry_date.asc`);
-  const pGoals = sbFetch(`${SUPABASE_URL}/rest/v1/day_goals?select=goal_date,goal,description&user_id=eq.${auth.userId}`).then(r=>r.json());
-  const pSettings = sbFetch(`${SUPABASE_URL}/rest/v1/app_settings?select=*&user_id=eq.${auth.userId}&limit=1`).then(r=>r.json());
-  [pAttempts, pJournal, pGoals, pSettings].forEach(pr=>pr.catch(()=>{}));
-  try{
-    const { res, rows } = await pAttempts;
-    if(res.status === 401){
-      if(auth.sessionInvalid) return false; // Supabase really did reject the session
-      state.loadOffline = true; loadCache(); state.loaded = true; mergeOutboxIntoEntries(); applyTheme(); return true; // just a connectivity blip — stay logged in
+  if(!active() || auth.sessionInvalid) return false;
+  const base = `${SUPABASE_URL}/rest/v1/`;
+  const results = await Promise.allSettled([
+    fetchAllRows(base+`attempts?select=*&user_id=eq.${owner}&order=created_at.asc,id.asc`),
+    fetchAllRows(base+`journal_entries?select=*&user_id=eq.${owner}&order=entry_date.asc`),
+    fetchAllRows(base+`day_goals?select=goal_date,goal,description&user_id=eq.${owner}&order=goal_date.asc`),
+    fetchAllRows(base+`app_settings?select=*&user_id=eq.${owner}&limit=1`)
+  ]);
+  if(!active() || auth.sessionInvalid) return false;
+  const rows = i=>results[i].status==='fulfilled' && Array.isArray(results[i].value.rows) ? results[i].value.rows : null;
+  if(rows(0)){
+    const fresh = state.entries.filter(e=>!initialIds.has(String(e.id)) && !e.pending);
+    state.entries = rows(0).map(rowToAttempt);
+    fresh.forEach(e=>{ if(!state.entries.some(x=>String(x.id)===String(e.id))) state.entries.push(e); });
+    state.entries.sort((a,b)=>a.ts-b.ts);
+  } else state.loadOffline=true;
+  state.journalLoadFailed=!rows(1);
+  if(rows(1)) state.journalEntries=rows(1).map(rowToJournal); else state.loadOffline=true;
+  if(rows(2)){
+    const oldGoals=state.dayGoals;
+    state.dayGoals={};
+    rows(2).forEach(g=>state.dayGoals[g.goal_date]={goal:g.goal||'',description:g.description||''});
+    // Recover goals left unsent by previous app versions.
+    const pend=lsGet(gPendKey(),{});
+    for(const [date,g] of Object.entries(oldGoals||{})){
+      if(g.unsynced && !pend[date]) pend[date]={user_id:owner,goal_date:date,goal:g.goal||null,description:g.description||null,updated_at:new Date().toISOString()};
     }
-    if(Array.isArray(rows)){
-      // Записи, сделанные пока шла загрузка, не должны пропасть из списка.
-      const fresh = state.entries.filter(e=> e.ts >= loadStartedAt - 5000 && !String(e.id).startsWith('local-'));
-      state.entries = rows.map(rowToAttempt);
-      fresh.forEach(e=>{ if(!state.entries.some(x=>String(x.id) === String(e.id))) state.entries.push(e); });
-      state.entries.sort((a,b)=>a.ts-b.ts);
-    } else state.loadOffline = true;
-  }catch(e){ console.error(e); state.loadOffline = true; }
-  if(state.loadOffline){ loadCache(); }
-  try{
-    const { rows: rows2 } = await pJournal;
-    state.journalEntries = Array.isArray(rows2) ? rows2.map(rowToJournal) : [];
-  }catch(e){ console.error(e); }
-  try{
-    const rowsG = await pGoals;
-    if(Array.isArray(rowsG)){
-      const prev = state.dayGoals || {};
-      state.dayGoals = {};
-      rowsG.forEach(g=>{ state.dayGoals[g.goal_date] = { goal: g.goal || '', description: g.description || '' }; });
-      Object.keys(prev).forEach(k=>{ if(!state.dayGoals[k] && prev[k].unsynced) state.dayGoals[k] = prev[k]; });
-    }
-  }catch(e){ console.error(e); }
-  try{
-    const rows3 = await pSettings;
-    if(Array.isArray(rows3) && rows3[0]){
-      state.settings.startDate = rows3[0].start_date || null;
-    }
-  }catch(e){ console.error(e); }
-  try{
-    const savedTheme = localStorage.getItem('arlilia_theme');
-    if(savedTheme) state.settings.theme = savedTheme;
-  }catch(e){}
-  applyTheme();
-  state.loaded = true; state.awardsReady = true;
-  mergeOutboxIntoEntries();
-  if(!state.loadOffline){ saveCache(); touchLastSeen(); flushOutbox(); }
+    if(!lsSet(gPendKey(),pend)){ state.dayGoals={...state.dayGoals,...oldGoals}; state.loadOffline=true; }
+  } else state.loadOffline=true;
+  if(rows(3)) state.settings.startDate=rows(3)[0]?.start_date||null; else state.loadOffline=true;
+  try{ const theme=localStorage.getItem('arlilia_theme'); if(theme) state.settings.theme=theme; }catch(e){}
+  applyTheme(); state.loaded=true; state.awardsReady=true;
+  mergeOutboxIntoEntries(); mergePendingJournal(); mergePendingGoals();
+  saveCache(); touchLastSeen();
+  if(navigator.onLine!==false) flushOutbox();
   return true;
 }
 
@@ -1343,19 +1387,14 @@ function applyTheme(){
 }
 
 async function saveStartDate(dateStr){
-  state.settings.startDate = dateStr || null;
   try{
     const res = await sbFetch(`${SUPABASE_URL}/rest/v1/app_settings?on_conflict=user_id`, {
-      method: 'POST',
-      headers: { 'Prefer': 'resolution=merge-duplicates,return=representation' },
-      body: JSON.stringify([{ user_id: auth.userId, start_date: dateStr || null }]),
+      method:'POST', headers:{'Prefer':'resolution=merge-duplicates,return=representation'},
+      body:JSON.stringify([{user_id:auth.userId,start_date:dateStr||null}])
     });
-    if(!res.ok){
-      const errText = await res.text();
-      console.error('saveStartDate failed', res.status, errText);
-      showToast('Не удалось сохранить дату: ' + res.status);
-    }
-  }catch(e){ console.error(e); showToast('Нет соединения — дата не сохранена'); }
+    if(!res.ok){ showToast('Не удалось сохранить дату: '+res.status); return false; }
+    state.settings.startDate=dateStr||null; saveCache(); return true;
+  }catch(e){ showToast('Нет соединения — дата не сохранена'); return false; }
 }
 
 function setTheme(theme){
@@ -1409,8 +1448,8 @@ async function updateAttempt(id, answers){
 }
 async function deleteAttempt(id){
   if(String(id).startsWith('local-')){
-    lsSet(outboxKey(), lsGet(outboxKey(), []).filter(x=>x.tempId !== id));
-    return true;
+    if(flushing){ showToast('Запись отправляется — повторите после синхронизации'); return false; }
+    return lsSet(outboxKey(), lsGet(outboxKey(), []).filter(x=>x.tempId !== id));
   }
   try{
     const res = await sbFetch(`${SUPABASE_URL}/rest/v1/attempts?id=eq.${encodeURIComponent(id)}&user_id=eq.${auth.userId}`, { method: 'DELETE' });
@@ -1453,87 +1492,39 @@ function saveErrorText0(status, errText){
   if(status === 401 || status === 403) return 'нужно заново войти.';
   return 'сервер ответил ошибкой (' + status + ').';
 }
-async function insertAttempt(answers){
-  try{
-    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/attempts`, {
-      method: 'POST',
-      headers: { 'Prefer': 'return=representation' },
-      body: JSON.stringify(attemptToRow(answers)),
-    });
-    if(!res.ok){
-      const errText = await res.text();
-      console.error('insertAttempt failed', res.status, errText);
-      showToast(saveErrorText(res.status, errText));
-      return null;
-    }
-    const rows = await res.json();
-    if(Array.isArray(rows) && rows[0]) return rowToAttempt(rows[0]);
-    showToast('Подход не сохранился — пустой ответ сервера');
-    return null;
-  }catch(err){
-    console.error(err);
-    if(!isNetworkError(err)){ state.lastSaveError = 'Ошибка приложения: ' + (err && err.message ? err.message : err); showToast('Подход не сохранён'); return null; }
-    // Offline: keep it on the phone and send it when the connection is back.
-    const row = { ...attemptToRow(answers), created_at: new Date().toISOString() };
-    const tempId = 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
-    lsSet(outboxKey(), lsGet(outboxKey(), []).concat([{ tempId, row }]));
-    showToast('Нет сети — подход сохранён на телефоне и отправится позже');
-    return { ...rowToAttempt({ ...row, id: tempId }), pending: true };
+function queueJournal(draft, remove=false){
+  if(!auth.userId || !draft || !draft.entryDate) return false;
+  const pend=lsGet(jPendKey(),{});
+  pend[draft.entryDate]=remove ? {__delete:true} : journalDraftToRow(draft);
+  if(!lsSet(jPendKey(),pend)){
+    showToast('Недостаточно памяти: дневник ещё не сохранён. Освободите место и повторите.'); return false;
   }
+  if(!remove) state.journalWasExisting=true;
+  saveCache(); return true;
 }
-
 async function persistJournal(){
-  const draft = state.journalDraft;
-  if(!draft || !draft.entryDate) return;
-  try{
-    const sentBody = JSON.stringify([journalDraftToRow(draft)]);
-    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/journal_entries?on_conflict=entry_date,user_id`, {
-      method: 'POST',
-      headers: { 'Prefer': 'resolution=merge-duplicates,return=representation' },
-      body: sentBody,
-    });
-    if(!res.ok){
-      const errText = await res.text();
-      console.error('persistJournal failed', res.status, errText);
-      showToast('Дневник не сохранился: ' + res.status);
-      return;
-    }
-    { const pend = lsGet(jPendKey(), {}); if(pend[draft.entryDate]){ delete pend[draft.entryDate]; lsSet(jPendKey(), pend); } }
-    const rows = await res.json();
-    if(Array.isArray(rows) && rows[0]){
-      const updated = rowToJournal(rows[0]);
-      const idx = state.journalEntries.findIndex(j => j.entryDate === updated.entryDate);
-      if(idx >= 0) state.journalEntries[idx] = updated; else state.journalEntries.push(updated);
-      if(state.journalDraft && state.journalDraft.entryDate === updated.entryDate){
-        // Only swap in the server copy if nothing was changed while the request
-        // was in flight — otherwise a quick second tap (e.g. a second
-        // «Саморегуляция» option) would be overwritten by the stale response.
-        if(JSON.stringify([journalDraftToRow(state.journalDraft)]) === sentBody) state.journalDraft = updated;
-        state.journalEditId = updated.entryDate;
-      }
-    }
-  }catch(e){
-    console.error(e);
-    if(isNetworkError(e)){
-      const pend = lsGet(jPendKey(), {}); pend[draft.entryDate] = journalDraftToRow(draft); lsSet(jPendKey(), pend);
-      showToast('Нет сети — дневник сохранён на телефоне и отправится позже');
-    } else showToast('Нет соединения — дневник не сохранён');
-  }
+  const draft=state.journalDraft;
+  if(!draft || !draft.entryDate) return false;
+  if(!queueJournal(draft,isJournalEntryEmpty(draft))) return false;
+  await flushOutbox();
+  return true;
 }
 async function deleteJournalEntry(entryDate){
-  try{
-    await sbFetch(`${SUPABASE_URL}/rest/v1/journal_entries?entry_date=eq.${entryDate}&user_id=eq.${auth.userId}`, {
-      method: 'DELETE',
-    });
-  }catch(e){ console.error(e); }
-  state.journalEntries = state.journalEntries.filter(j => j.entryDate !== entryDate);
+  if(!state.journalWasExisting && !lsGet(jPendKey(),{})[entryDate]){
+    state.journalEntries=state.journalEntries.filter(j=>j.entryDate!==entryDate); saveCache(); return true;
+  }
+  if(!queueJournal({entryDate},true)) return false;
+  state.journalEntries=state.journalEntries.filter(j=>j.entryDate!==entryDate);
+  saveCache(); await flushOutbox(); return true;
 }
-let journalSaveTimer = null;
+let journalSaveTimer=null;
 function scheduleJournalSave(){
-  saveCache();
+  const draft=state.journalDraft;
   clearTimeout(journalSaveTimer);
-  journalSaveTimer = setTimeout(persistJournal, 500);
+  if(!draft || !draft.entryDate || isJournalEntryEmpty(draft) || !queueJournal(draft)) return;
+  journalSaveTimer=setTimeout(()=>flushOutbox(),500);
 }
+
 function isJournalEntryEmpty(entry){
   if(entry.scrubbed) return false; // text removed after 3 days, but the entry still counts as filled
   if(entry.sleepQuality || JOURNAL_LEGACY_FIELDS.some(([k]) => entry[k])) return false;
@@ -1542,7 +1533,7 @@ function isJournalEntryEmpty(entry){
     if(v !== undefined && v !== null && v !== '') return true;
     // number_note fields (e.g. "Сон") can be filled in with only the text
     // note and no number — that still counts as content.
-    if(f.type === 'number_note'){
+    if(f.type === 'number_note' || f.type === 'sleep'){
       const note = entry[f.id + 'Note'];
       if(note !== undefined && note !== null && note !== '') return true;
     }
@@ -1625,14 +1616,16 @@ function journalDaysInMonth(monthDate){
 function daysSinceStart(){
   if(!state.settings.startDate) return null;
   const start = new Date(state.settings.startDate + 'T00:00:00');
-  const diff = Math.floor((startOfDay(Date.now()) - start.getTime()) / 86400000);
-  return diff + 1;
+  const now=new Date();
+  const diff=Math.round((Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())-Date.UTC(start.getFullYear(),start.getMonth(),start.getDate()))/86400000);
+  return diff>=0 ? diff+1 : null;
 }
 function dayNumberForTs(ts){
   if(!state.settings.startDate) return null;
   const start = new Date(state.settings.startDate + 'T00:00:00');
-  const diff = Math.floor((startOfDay(ts) - start.getTime()) / 86400000);
-  return diff + 1;
+  const day=new Date(ts);
+  const diff=Math.round((Date.UTC(day.getFullYear(),day.getMonth(),day.getDate())-Date.UTC(start.getFullYear(),start.getMonth(),start.getDate()))/86400000);
+  return diff>=0 ? diff+1 : null;
 }
 
 /* ---------- all-time aggregates (Progress tab headline tiles) ---------- */
@@ -2135,7 +2128,7 @@ function renderAppBar(){
         <button class="gear-btn ${state.tab==='settings'?'active':''}" data-action="toggle-settings" aria-label="Настройки">⚙</button>
       </div>
     </div>
-    ${(typeof navigator !== 'undefined' && navigator.onLine === false) ? '<div class="offline-strip">Нет сети — записи сохранятся на телефоне и отправятся позже</div>' : ''}
+    ${(typeof navigator !== 'undefined' && navigator.onLine === false) ? '<div class="offline-strip">Нет сети — записи сохранятся на телефоне и отправятся позже</div>' : state.loadOffline ? '<div class="offline-strip">Часть данных недоступна. Показана последняя сохранённая копия.</div>' : ''}
     ${state.streakInfoOpen ? renderStreakInfo() : ''}
     ${state.awardDetail ? renderAwardDetail() : ''}
     ${state.calDay ? renderCalDay() : ''}
@@ -2192,35 +2185,64 @@ function renderOnboarding(){
   return '';
 }
 
+let recoveryToken=null;
 function renderLogin(){
-  const isSignup = state.authMode === 'signup';
+  const mode=state.authMode, isSignup=mode==='signup', forgot=mode==='forgot', recovery=mode==='recovery';
   return `
-    <div style="padding:14vh 20px 24px; max-width:360px; margin:0 auto;">
-      <div class="eyebrow" style="text-align:center;">${isSignup ? 'Регистрация' : 'Вход'}</div>
-      <h1 style="text-align:center; margin-bottom:34px;">Arlilia</h1>
-      <div class="choice-row" style="margin-bottom:22px;">
+    <div style="padding:14vh 20px 24px;max-width:360px;margin:0 auto;">
+      <div class="eyebrow" style="text-align:center;">${recovery?'Новый пароль':forgot?'Восстановление доступа':isSignup?'Регистрация':'Вход'}</div>
+      <h1 style="text-align:center;margin-bottom:34px;">Arlilia</h1>
+      ${recovery||forgot?'':`<div class="choice-row" style="margin-bottom:22px;">
         <button class="choice-btn ${!isSignup?'selected':''}" data-action="auth-mode-login">Вход</button>
         <button class="choice-btn ${isSignup?'selected':''}" data-action="auth-mode-signup">Регистрация</button>
-      </div>
-      <div class="field">
-        <div class="field-label">Email</div>
-        <input type="email" id="login-email" placeholder="you@example.com" autocomplete="username">
-      </div>
-      <div class="field">
-        <div class="field-label">Пароль</div>
-        <input type="password" id="login-password" placeholder="••••••••" autocomplete="${isSignup?'new-password':'current-password'}">
-      </div>
-      ${isSignup ? `
-      <div class="field">
-        <div class="field-label">Повторите пароль</div>
+      </div>`}
+      ${recovery?'':`<div class="field">
+        <label class="field-label" for="login-email">Email</label>
+        <input type="email" id="login-email" value="${esc(state.loginEmail||'')}" placeholder="you@example.com" autocomplete="username" autocapitalize="none">
+      </div>`}
+      ${forgot?'':`<div class="field">
+        <label class="field-label" for="login-password">${recovery?'Новый пароль':'Пароль'}</label>
+        <input type="password" id="login-password" placeholder="••••••••" autocomplete="${isSignup||recovery?'new-password':'current-password'}">
+      </div>`}
+      ${isSignup||recovery?`<div class="field">
+        <label class="field-label" for="login-password2">Повторите пароль</label>
         <input type="password" id="login-password2" placeholder="••••••••" autocomplete="new-password">
-      </div>` : ''}
-      ${state.loginError ? `<div style="color:var(--warn); font-size:13px; margin:4px 0 14px;">${state.loginError}</div>` : ''}
-      ${state.loginNotice ? `<div style="color:var(--good); font-size:13px; margin:4px 0 14px;">${state.loginNotice}</div>` : ''}
-      ${(!state.loginError && !state.loginNotice) ? '<div style="height:10px"></div>' : ''}
-      <button class="btn btn-primary" data-action="${isSignup?'do-signup':'do-login'}" ${state.loginBusy ? 'disabled' : ''}>${state.loginBusy ? (isSignup?'Создаём…':'Входим…') : (isSignup?'Создать профиль':'Войти')}</button>
-    </div>
-  `;
+      </div>`:''}
+      ${state.loginError?`<div role="alert" style="color:var(--warn);font-size:13px;margin:4px 0 14px;">${esc(state.loginError)}</div>`:''}
+      ${state.loginNotice?`<div role="status" style="color:var(--good);font-size:13px;margin:4px 0 14px;">${esc(state.loginNotice)}</div>`:''}
+      <button class="btn btn-primary" data-action="${recovery?'do-recover-password':forgot?'do-forgot':isSignup?'do-signup':'do-login'}" ${state.loginBusy?'disabled':''}>${state.loginBusy?'Подождите…':recovery?'Сохранить новый пароль':forgot?'Отправить ссылку':isSignup?'Создать профиль':'Войти'}</button>
+      ${mode==='login'?'<button class="btn btn-ghost" style="margin-top:10px;" data-action="auth-mode-forgot">Забыли пароль?</button>':''}
+      ${forgot||recovery?'<button class="btn btn-ghost" style="margin-top:10px;" data-action="auth-mode-login">Вернуться ко входу</button>':''}
+    </div>`;
+}
+async function requestPasswordReset(){
+  if(state.loginBusy) return;
+  const input=document.getElementById('login-email');
+  const email=(input?.value||'').trim(); state.loginEmail=email;
+  if(!email || !input.checkValidity()){ state.loginError='Введите корректный email'; render(); return; }
+  state.loginBusy=true; state.loginError=null; state.loginNotice=null; render();
+  try{
+    const redirect=location.origin+'/';
+    const res=await fetch(`${SUPABASE_URL}/auth/v1/recover?redirect_to=${encodeURIComponent(redirect)}`,{
+      method:'POST',headers:{apikey:SUPABASE_KEY,'Content-Type':'application/json'},body:JSON.stringify({email})
+    });
+    if(!res.ok){ const data=await res.json().catch(()=>null); state.loginError=translateAuthError(data,'Не удалось отправить письмо'); }
+    else state.loginNotice='Если аккаунт существует, на почту придёт ссылка для восстановления пароля.';
+  }catch(e){ state.loginError='Нет соединения — повторите позже'; }
+  finally{ state.loginBusy=false; render(); }
+}
+async function submitRecoveryPassword(){
+  if(state.loginBusy) return;
+  const first=document.getElementById('login-password')?.value||'', second=document.getElementById('login-password2')?.value||'';
+  if(!recoveryToken){ state.loginError='Ссылка для восстановления истекла. Запросите новую.'; render(); return; }
+  if(first.length<6 || first!==second){ state.loginError=first.length<6?'Пароль должен быть не короче 6 символов':'Пароли не совпадают'; render(); return; }
+  state.loginBusy=true;state.loginError=null;render();
+  try{
+    const res=await fetch(`${SUPABASE_URL}/auth/v1/user`,{method:'PUT',headers:{apikey:SUPABASE_KEY,Authorization:'Bearer '+recoveryToken,'Content-Type':'application/json'},body:JSON.stringify({password:first})});
+    if(!res.ok){ state.loginError=translateAuthError(await res.json().catch(()=>null),'Не удалось сменить пароль. Запросите новую ссылку.'); return; }
+    recoveryToken=null; state.authMode='login'; state.loginNotice='Пароль изменён. Теперь войдите с новым паролем.';
+  }catch(e){state.loginError='Нет соединения — пароль не изменён';}
+  finally{state.loginBusy=false;render();}
 }
 
 /* ---- Иконки вкладок (одинаковые на iPhone и Android) и картинки для пустых экранов ---- */
@@ -2261,7 +2283,7 @@ function renderTabbar(){
 /* ---------- Practice tab ---------- */
 function pendingSyncCount(){
   if(!auth.userId) return 0;
-  return (lsGet(outboxKey(), []) || []).length + Object.keys(lsGet(jPendKey(), {}) || {}).length;
+  return (lsGet(outboxKey(), []) || []).length + Object.keys(lsGet(jPendKey(), {}) || {}).length + Object.keys(lsGet(gPendKey(), {}) || {}).length;
 }
 function getQuick(){ return lsGet('arlilia_quick', false) === true; }
 function lastRepeatableAttempt(){
@@ -2302,7 +2324,7 @@ function renderPracticeHome(){
       : `<span style="color:${tier.c}">${tier.name}</span>${ti === 1 || ti === 4 ? ' ✓' : ''} · до «${nextTier.name}» ещё ${nextTier.at - todayCount}`;
   const numColor = todayCount >= need ? tier.c : 'var(--accent)';
   const remind = getRemind();
-  const needJournal = remind.on && (new Date().getHours()*60 + new Date().getMinutes()) >= remind.hour*60 + remind.min && !findTodayJournal();
+  const needJournal = remind.on && (new Date().getHours()*60 + new Date().getMinutes()) >= remind.hour*60 + remind.min && (!findTodayJournal() || isJournalEntryEmpty(findTodayJournal()));
   const last = lastRepeatableAttempt();
   return `
     <div class="home-hero">
@@ -2314,7 +2336,7 @@ function renderPracticeHome(){
         <svg viewBox="0 0 206 206" aria-hidden="true">${arcs}</svg>
         <div class="today-badge">
           <div class="today-badge-num" style="color:${numColor}">${todayCount}</div>
-          <div class="today-badge-lbl">подход${todayCount===1?'':(todayCount>=2&&todayCount<=4?'а':'ов')} сегодня</div>
+          <div class="today-badge-lbl">подход${todayCount%10===1&&todayCount%100!==11?'':(todayCount%10>=2&&todayCount%10<=4&&(todayCount%100<12||todayCount%100>14)?'а':'ов')} сегодня</div>
         </div>
       </div>
     </div>
@@ -2363,18 +2385,12 @@ function renderDayGoal(dk){
   </div>`;
 }
 async function saveDayGoal(dk, goal, description){
-  state.dayGoals = state.dayGoals || {};
-  state.dayGoals[dk] = { goal, description, unsynced: true };
-  saveCache();
-  try{
-    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/day_goals?on_conflict=user_id,goal_date`, {
-      method: 'POST',
-      headers: { 'Prefer': 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify([{ user_id: auth.userId, goal_date: dk, goal: goal || null, description: description || null, updated_at: new Date().toISOString() }]),
-    });
-    if(res.ok){ delete state.dayGoals[dk].unsynced; saveCache(); }
-    else { console.error('goal save', res.status, await res.text()); showToast('Цель не сохранилась на сервере: ' + res.status); }
-  }catch(e){ showToast('Нет связи — цель сохранится на этом устройстве'); }
+  const pend=lsGet(gPendKey(),{});
+  pend[dk]={user_id:auth.userId,goal_date:dk,goal:goal||null,description:description||null,updated_at:new Date().toISOString()};
+  if(!lsSet(gPendKey(),pend)){ showToast('Недостаточно памяти — цель не сохранена'); return false; }
+  state.dayGoals[dk]={goal,description,unsynced:true};
+  saveCache(); await flushOutbox();
+  return true;
 }
 
 function renderPracticeWizard(){
@@ -3136,7 +3152,7 @@ function renderSettings(){
     <div class="card" style="margin-bottom:16px;">
       <div class="jc-title">Дата начала занятий</div>
       <div class="date-input-wrap">
-        <input type="date" id="settings-start-date" value="${state.settings.startDate || ''}">
+        <input type="date" id="settings-start-date" max="${todayKey()}" value="${esc(state.settings.startDate || '')}">
       </div>
       <div style="display:flex; gap:10px; margin-top:12px;">
         <button class="btn btn-primary" style="flex:1; min-width:0; padding-left:6px; padding-right:6px; font-size:15px;" data-action="confirm-start-date" ${state.startDateSaving ? 'disabled' : ''}>${state.startDateSaving ? 'Сохраняем…' : 'Подтвердить дату'}</button>
@@ -3206,13 +3222,13 @@ function renderSettings(){
     <div class="card" style="margin-bottom:16px; border-color: var(--warn);">
       <div class="jc-title" style="color: var(--warn);">Сбросить данные</div>
       ${state.confirmReset ? `
-        <div class="autosave-hint" style="margin:0 0 16px; color: var(--warn); font-size:14px;">Это навсегда удалит все подходы, записи дневника и дату начала занятий. Отменить не получится. Точно сбросить?</div>
+        <div class="autosave-hint" style="margin:0 0 16px; color: var(--warn); font-size:14px;">Это навсегда удалит все подходы, записи дневника, цели ФТ и дату начала занятий. Отменить не получится. Точно сбросить?</div>
         <div style="display:flex; gap:8px;">
           <button class="btn btn-ghost" style="flex:1;" data-action="cancel-reset-data" ${state.resetBusy?'disabled':''}>Отмена</button>
           <button class="btn btn-primary" style="flex:1; background: var(--warn);" data-action="confirm-reset-data" ${state.resetBusy?'disabled':''}>${state.resetBusy ? 'Удаляем…' : 'Да, удалить всё'}</button>
         </div>
       ` : `
-        <div class="autosave-hint" style="margin:0 0 16px;">Удалит все подходы и записи дневника, чтобы начать вести заново.</div>
+        <div class="autosave-hint" style="margin:0 0 16px;">Удалит все подходы, записи дневника, цели ФТ и дату начала занятий.</div>
         <button class="btn btn-ghost" style="border-color: var(--warn); color: var(--warn);" data-action="ask-reset-data">Сбросить все данные</button>
       `}
     </div>
@@ -3237,6 +3253,7 @@ function attachHandlers(){
   const streakModalCard = app.querySelector('.modal-card');
   if(streakModalCard) streakModalCard.addEventListener('click', e=> e.stopPropagation());
   app.querySelectorAll('[data-tab]').forEach(el=> el.addEventListener('click', e=>{
+    if(state.resetBusy || state.goalSaving) return;
     const next = e.currentTarget.getAttribute('data-tab');
     state.tab = next;
     state.exerciseCategory = null; // exercises / reference tabs always open on their menu
@@ -3493,7 +3510,7 @@ function attachHandlers(){
       render();
     });
   }
-  ['login-password','login-password2'].forEach(id=>{
+  ['login-email','login-password','login-password2'].forEach(id=>{
     const el = app.querySelector('#'+id);
     if(el){
       el.addEventListener('keydown', (e)=>{
@@ -3506,6 +3523,8 @@ function attachHandlers(){
 function doLoginFromForm(){
   if(state.loginBusy) return;
   const email = (document.getElementById('login-email')||{}).value || '';
+  state.loginEmail=email.trim();
+  if(email.trim() && !document.getElementById('login-email').checkValidity()){ state.loginError='Проверьте формат email'; render(); return; }
   const password = (document.getElementById('login-password')||{}).value || '';
   if(!email.trim() || !password){
     state.loginError = 'Введите email и пароль';
@@ -3518,6 +3537,8 @@ function doLoginFromForm(){
 function doSignupFromForm(){
   if(state.loginBusy) return;
   const email = (document.getElementById('login-email')||{}).value || '';
+  state.loginEmail=email.trim();
+  if(email.trim() && !document.getElementById('login-email').checkValidity()){ state.loginError='Проверьте формат email'; render(); return; }
   const password = (document.getElementById('login-password')||{}).value || '';
   const password2 = (document.getElementById('login-password2')||{}).value || '';
   if(!email.trim() || !password){
@@ -3540,6 +3561,8 @@ function doSignupFromForm(){
 
 function doAuthFromForm(){
   if(state.authMode === 'signup') doSignupFromForm();
+  else if(state.authMode === 'forgot') requestPasswordReset();
+  else if(state.authMode === 'recovery') submitRecoveryPassword();
   else doLoginFromForm();
 }
 
@@ -3550,6 +3573,7 @@ function endOnboarding(){
 
 async function onAction(e){
   const action = e.currentTarget.getAttribute('data-action');
+  if(state.practiceSaving || state.journalSaving || state.resetBusy || state.goalSaving) return;
 
   if(action === 'toggle-streak-info'){
     state.streakInfoOpen = true; render(); return;
@@ -3602,26 +3626,32 @@ async function onAction(e){
     const input = document.getElementById('settings-start-date');
     const val = input ? input.value : '';
     state.startDateSaving = true; render();
-    await saveStartDate(val || null);
+    if(val && val > todayKey()){ state.startDateSaving=false; showToast('Дата начала не может быть в будущем'); render(); return; }
+    const saved=await saveStartDate(val || null);
     state.startDateSaving = false;
-    showToast(val ? 'Сохранено ✓' : 'Дата начала очищена');
+    if(saved) showToast(val ? 'Сохранено ✓' : 'Дата начала очищена');
     render();
     return;
   } else if(action === 'reset-start-date'){
     state.startDateSaving = true; render();
-    await saveStartDate(null);
+    const saved=await saveStartDate(null);
     state.startDateSaving = false;
-    showToast('Дата начала сброшена');
+    if(saved) showToast('Дата начала сброшена');
     render();
     return;
   } else if(action === 'do-login'){
     doLoginFromForm(); return;
   } else if(action === 'do-signup'){
     doSignupFromForm(); return;
-  } else if(action === 'auth-mode-login'){
-    state.authMode = 'login'; state.loginError = null; state.loginNotice = null; render(); return;
-  } else if(action === 'auth-mode-signup'){
-    state.authMode = 'signup'; state.loginError = null; state.loginNotice = null; render(); return;
+  } else if(action === 'do-forgot'){
+    requestPasswordReset(); return;
+  } else if(action === 'do-recover-password'){
+    submitRecoveryPassword(); return;
+  } else if(['auth-mode-login','auth-mode-signup','auth-mode-forgot'].includes(action)){
+    if(state.loginBusy) return;
+    state.loginEmail=document.getElementById('login-email')?.value?.trim() || state.loginEmail;
+    if(state.authMode==='recovery') recoveryToken=null;
+    state.authMode=action.slice('auth-mode-'.length); state.loginError=null; state.loginNotice=null; render(); return;
   } else if(action === 'logout'){
     logout(); return;
   } else if(action === 'ask-reset-data'){
@@ -3668,10 +3698,16 @@ async function onAction(e){
   } else if(action === 'save-goal'){
     const gt = (document.getElementById('goal-text') || {}).value || '';
     const gd = (document.getElementById('goal-desc') || {}).value || '';
-    state.goalEditing = false;
-    render();
-    await saveDayGoal(todayKey(), gt.trim(), gd.trim());
-    showToast('Сохранено ✓');
+    const dk=todayKey();
+    if(state.goalSaving) return;
+    state.goalSaving=true;
+    document.querySelectorAll('.goal-form input,.goal-form textarea,.goal-form button').forEach(el=>el.disabled=true);
+    const saved=await saveDayGoal(dk,gt.trim(),gd.trim()); state.goalSaving=false;
+    if(!saved){ document.querySelectorAll('.goal-form input,.goal-form textarea,.goal-form button').forEach(el=>el.disabled=false); return; }
+    if(saved){
+      state.goalEditing=false; render();
+      showToast(lsGet(gPendKey(),{})[dk]?'Цель на устройстве — ждёт отправки':'Сохранено ✓');
+    }
   } else if(action === 'use-goal-hint'){
     const yj = journalEntryOnDate(prevDateKey(todayKey()));
     if(yj && yj.intentions){ await saveDayGoal(todayKey(), String(yj.intentions).trim().slice(0,200), ''); }
@@ -3711,57 +3747,44 @@ async function onAction(e){
     commitWizOther();
     state.qIndex = Math.min(activeQuestions().length - 1, state.qIndex + 1);
   } else if(action === 'save-practice'){
+    if(state.practiceSaving) return;
     commitWizOther();
-    state.saveError = null; state.lastSaveError = null;
-    state.repeatMode = false;
-    state.practiceActive = false;
-    render();
-    const keepAnswers = state.answers, keepEditId = state.editingAttemptId;
-    // Если сервер отказал — возвращаем в мастер с теми же ответами, ничего не теряется.
-    const restoreWizard = ()=>{
-      state.answers = keepAnswers; state.editingAttemptId = keepEditId;
-      state.practiceActive = true; state.qIndex = activeQuestions().length - 1;
-      state.saveError = state.lastSaveError || 'Не удалось сохранить. Введённое не потеряно.';
-      render();
-    };
-    if(state.editingAttemptId){
-      // Правка: сразу показываем изменения, на сервер отправляем в фоне.
-      const editId = state.editingAttemptId;
-      state.editingAttemptId = null;
-      const idx = state.entries.findIndex(x=> String(x.id) === String(editId));
-      const before = idx >= 0 ? state.entries[idx] : null;
-      if(before){
-        state.entries[idx] = { ...rowToAttempt({ ...attemptToRow(keepAnswers), id: editId, created_at: new Date(before.ts).toISOString() }) };
-        saveCache();
-      }
-      render();
-      showToast('Сохранено ✓');
-      updateAttempt(editId, keepAnswers).then(updated=>{
-        const i2 = state.entries.findIndex(x=> String(x.id) === String(editId));
-        if(updated){ if(i2 >= 0) state.entries[i2] = updated; saveCache(); }
-        else if(before && i2 >= 0){ state.entries[i2] = before; saveCache(); showToast('Изменения не сохранились на сервере и отменены'); }
-        render();
-      });
+    state.saveError=null; state.lastSaveError=null;
+    const answers=state.answers, editId=state.editingAttemptId;
+    if(editId){
+      state.practiceSaving=true; render();
+      document.querySelectorAll('.wiz-shell input,.wiz-shell textarea,.wiz-shell button').forEach(el=>el.disabled=true);
+      try{
+        const updated=await updateAttempt(editId,answers);
+        if(!updated){ state.saveError='Изменения не подтверждены сервером. Повторите сохранение.'; return; }
+        const idx=state.entries.findIndex(x=>String(x.id)===String(editId));
+        if(idx>=0) state.entries[idx]=updated;
+        saveCache(); state.practiceActive=false; state.editingAttemptId=null; state.repeatMode=false;
+        showToast('Сохранено ✓');
+      }finally{ state.practiceSaving=false; render(); }
       return;
     }
-    // Новая ФТ: сразу кладём на телефон и показываем, отправляем на сервер в фоне —
-    // не нужно ждать ответа, даже при медленном интернете.
-    const row = { ...attemptToRow(keepAnswers), created_at: new Date().toISOString() };
-    const tempId = 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
-    lsSet(outboxKey(), lsGet(outboxKey(), []).concat([{ tempId, row }]));
-    state.entries.push({ ...rowToAttempt({ ...row, id: tempId }), pending: true });
-    saveCache();
-    render();
-    showToast('Сохранено ✓');
+    const row={...attemptToRow(answers),id:makeAttemptId(),created_at:new Date().toISOString()};
+    const tempId='local-'+row.id;
+    if(!lsSet(outboxKey(), lsGet(outboxKey(),[]).concat([{tempId,row}]))){
+      state.saveError='Недостаточно памяти — запись ещё не сохранена. Освободите место и повторите.'; showToast(state.saveError); render(); return;
+    }
+    state.repeatMode=false; state.practiceActive=false;
+    state.entries.push({...rowToAttempt({...row,id:tempId}),pending:true});
+    saveCache(); render();
+    showToast('Запись сохранена на устройстве — отправляем…');
     flushOutbox().then(()=>{
-      if(lsGet(outboxKey(), []).some(x=>x.tempId === tempId)){
-        showToast(state.flushError ? ('Запись на телефоне, пока не отправилась: ' + state.flushError) : 'Нет сети — запись сохранена на телефоне и отправится позже');
-      }
+      if(!auth.userId) return;
+      if(lsGet(outboxKey(),[]).some(x=>x.tempId===tempId)) showToast('Запись на устройстве — ждёт отправки'+(state.flushError?' ('+state.flushError+')':''));
+      else showToast('Подход сохранён ✓');
     });
     return;
 
+
   } else if(action === 'new-journal'){
     let entry = findTodayJournal();
+    if(!entry && state.journalLoadFailed && navigator.onLine!==false){ showToast('Не удалось загрузить дневник. Обновите страницу перед вводом.'); return; }
+    state.journalWasExisting=!!entry;
     if(!entry){
       const entryDate = todayKey();
       entry = { entryDate, ts: new Date(entryDate + 'T12:00:00').getTime() };
@@ -3802,24 +3825,23 @@ async function onAction(e){
     commitPendingMulti();
     state.journalStepIndex = Math.min(JOURNAL_STEPS.length - 1, state.journalStepIndex + 1);
   } else if(action === 'done-journal'){
-    commitPendingMulti();
-    clearTimeout(journalSaveTimer);
-    const draft = state.journalDraft;
-    state.journalFormActive = false;
-    state.journalStepIndex = 0;
-    state.journalView = 'home';
-    render();
-    if(draft && draft.entryDate){
-      if(isJournalEntryEmpty(draft)){
-        if(state.journalEditId) await deleteJournalEntry(draft.entryDate);
-        else state.journalEntries = state.journalEntries.filter(j => j.entryDate !== draft.entryDate);
-      } else {
-        await persistJournal();
-        showToast('Сохранено ✓');
+    if(state.journalSaving) return;
+    commitPendingMulti(); clearTimeout(journalSaveTimer);
+    const draft=state.journalDraft;
+    state.journalSaving=true;
+    document.querySelectorAll('.wiz-shell input,.wiz-shell textarea,.wiz-shell button').forEach(el=>el.disabled=true);
+    try{
+      if(draft && draft.entryDate){
+        const date=draft.entryDate, empty=isJournalEntryEmpty(draft);
+        const ok=empty ? await deleteJournalEntry(date) : await persistJournal();
+        if(!ok) return;
+        const pending=!!lsGet(jPendKey(),{})[date];
+        showToast(pending?'Дневник на устройстве — ждёт отправки':(empty?'Пустая запись удалена':'Дневник сохранён ✓'));
       }
-    }
-    render();
+      state.journalFormActive=false; state.journalStepIndex=0; state.journalView='home';
+    } finally { state.journalSaving=false; render(); }
     return;
+
 
   } else if(action === 'toggle-ft-desc'){
     const did = e.currentTarget.getAttribute('data-did');
@@ -3867,7 +3889,8 @@ async function onAction(e){
 
 /* ---------- toast ---------- */
 function showToast(msg){
-  const t = document.createElement('div');
+  document.getElementById('app-toast')?.remove();
+  const t = document.createElement('div'); t.id='app-toast'; t.setAttribute('role','status');
   t.textContent = msg;
   t.style.cssText = 'position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:#1E3838;color:#F2F7F6;padding:11px 20px;border-radius:999px;font-size:14px;z-index:999;box-shadow:0 6px 18px rgba(0,0,0,.25);opacity:0;transition:opacity .2s ease;font-family:-apple-system,sans-serif;max-width:88vw;text-align:center;';
   document.body.appendChild(t);
@@ -4424,6 +4447,12 @@ function copyJournalImage(){
 
 async function boot(){
   loadSession();
+  const fragment=new URLSearchParams(location.hash.slice(1));
+  if(fragment.get('type')==='recovery' && fragment.get('access_token')){
+    recoveryToken=fragment.get('access_token');
+    history.replaceState(null,'',location.pathname+location.search);
+    clearLocalUserData(); clearSession(); state=initialState(); state.authMode='recovery'; render(); return;
+  }
   try{
     const savedTheme = localStorage.getItem('arlilia_theme');
     if(savedTheme) state.settings.theme = savedTheme;
@@ -4436,7 +4465,7 @@ async function boot(){
   }
   state.loggedIn = true;
   // Если на телефоне уже есть сохранённые данные — показываем их сразу, а свежие подгружаем в фоне.
-  if(loadCache()){ state.loaded = true; mergeOutboxIntoEntries(); }
+  if(loadCache()){ state.loaded = true; mergeOutboxIntoEntries(); mergePendingJournal(); mergePendingGoals(); }
   render();
   const ok = await loadAll();
   if(ok === false){
@@ -4444,7 +4473,7 @@ async function boot(){
     state.loggedIn = false;
     state.loginNotice = 'Сессия истекла — войдите снова. Дальше вход будет сохраняться.';
   } else if(state.loadOffline){
-    showToast('Нет соединения — показаны сохранённые данные');
+    showToast('Часть данных не загрузилась. Проверьте соединение.');
   } else if(!state.settings.startDate){
     // First-time setup nudge: a popup, then an arrow pointing at the
     // settings gear — only for someone who hasn't set a start date yet
@@ -4462,24 +4491,25 @@ boot();
 // it the moment the app comes back to the foreground (before any data call
 // has a chance to fail), and keep this tab in step with other tabs/windows
 // that may have rotated the refresh token.
-document.addEventListener('visibilitychange', ()=>{
-  if(document.visibilityState !== 'visible' || !state.loggedIn) return;
-  syncSessionFromStorage();
-  auth.sessionInvalid = false;
-  ensureFreshToken().then(()=>{
-    flushOutbox();
-    // The server genuinely rejected the saved login — say so, rather than
-    // leaving the screen showing data that can no longer be saved.
-    if(auth.sessionInvalid && state.loggedIn){
-      clearSession();
-      state.loggedIn = false; state.loaded = false;
-      state.loginNotice = 'Сессия истекла — войдите снова. Дальше вход будет сохраняться.';
-      render();
-    }
-  });
-});
-window.addEventListener('online', ()=>{ if(state.loggedIn){ ensureFreshToken().then(flushOutbox); if(!state.practiceActive && !state.journalFormActive) render(); } });
-window.addEventListener('offline', ()=>{ if(state.loggedIn && !state.practiceActive && !state.journalFormActive) render(); });
+let lastDataRefresh=0;
+async function onResume(){
+  if(!state.loggedIn || !auth.userId || state.resetBusy) return;
+  syncSessionFromStorage(); auth.sessionInvalid=false;
+  await ensureFreshToken();
+  if(auth.sessionInvalid && state.loggedIn){
+    clearSession(); state=initialState(); state.loginNotice='Сессия истекла — войдите снова.'; render(); return;
+  }
+  touchLastSeen(); await flushOutbox();
+  if(!state.practiceActive && !state.journalFormActive && !state.goalEditing && !state.pwOpen && !state.resetBusy &&
+     !state.startDateSaving && Date.now()-lastDataRefresh>60000){
+    lastDataRefresh=Date.now(); await loadAll();
+    if(!state.practiceActive && !state.journalFormActive && !state.goalEditing && !state.pwOpen) render();
+  }
+}
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible') onResume().catch(console.error); });
+window.addEventListener('online',()=>{ onResume().catch(console.error); });
+window.addEventListener('offline',()=>{ if(state.loggedIn&&!state.practiceActive&&!state.journalFormActive&&!state.goalEditing&&!state.pwOpen) render(); });
+
 function refreshStepCount(){ const el = document.querySelector('.step-count'); if(el) el.textContent = el.textContent.replace(/ · без сети$/, '') + offlineNote(); }
 window.addEventListener('offline', refreshStepCount);
 window.addEventListener('online', refreshStepCount);
@@ -4488,9 +4518,20 @@ document.addEventListener('focusin', (e)=>{
   if(!t || !/^(INPUT|TEXTAREA)$/.test(t.tagName) || t.type === 'time' || t.type === 'date') return;
   setTimeout(()=>{ try{ t.scrollIntoView({ block:'center', behavior:'smooth' }); }catch(_){} }, 320);
 });
-window.addEventListener('storage', (ev)=>{
-  if(ev.key === 'arlilia_session') syncSessionFromStorage();
+window.addEventListener('storage',ev=>{
+  if(ev.key!=='arlilia_session' && ev.key!==null) return;
+  let next=null; try{next=JSON.parse(localStorage.getItem('arlilia_session')||'null');}catch(e){}
+  if((next?.user_id||null)!==(auth.userId||null)){
+    clearTimeout(journalSaveTimer); auth.userId=null; auth.accessToken=null; auth.refreshToken=null;
+    state=initialState(); document.getElementById('app').textContent=''; location.reload(); return;
+  }
+  syncSessionFromStorage();
 });
+// Refresh the visible reminder each minute without interrupting forms or typing.
+setInterval(()=>{
+  if(state.loggedIn && state.loaded && !document.hidden && pendingSyncCount() && navigator.onLine!==false) flushOutbox();
+  if(state.loggedIn && state.loaded && !document.hidden && state.tab==='practice' && !state.practiceActive && !state.journalFormActive && !state.goalEditing && !state.streakInfoOpen && !state.awardDetail && !state.onboarding) render();
+},60000);
 // Ask the browser not to evict this site's saved data (the saved login lives
 // in localStorage) when it's low on space. Best-effort; ignored if unsupported.
 try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
@@ -4537,7 +4578,7 @@ window.addEventListener('load', ()=>{ checkForUpdate(); });
 document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) checkForUpdate(); });
 setInterval(checkForUpdate, 30 * 60 * 1000);
 
-try{ ['gesturestart','gesturechange','gestureend'].forEach(function(ev){ document.addEventListener(ev, function(e){ e.preventDefault(); }, {passive:false}); }); }catch(e){}
+
 </script>
 </body>
 </html>
